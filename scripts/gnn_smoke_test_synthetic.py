@@ -1,129 +1,141 @@
 """
-Smoke test for GNN training pipeline using synthetic data.
-This bypasses the need for pre-computed ESM2 embeddings.
+scripts/gnn_smoke_test_synthetic.py
+====================================
+Smoke test for the GNN pipeline using synthetic data.
+No real embeddings or shap_data.pkl required.
 
-Usage:
+Usage (from project root):
   source .venv/bin/activate
-  python3 scripts/gnn_smoke_test_synthetic.py
+  pip install -e .                          # only needed once after pip install -e .
+  python scripts/gnn_smoke_test_synthetic.py
 """
 
 import torch
-import torch.nn as nn
+import torch.nn.functional as F
 import numpy as np
-from torch_geometric.data import Data, DataLoader
-from iggytop.gnn.models import build_model, GNNLinkPredictor
+from torch_geometric.data import HeteroData
 from sklearn.metrics import roc_auc_score
 
-def create_synthetic_graph(num_tcr_nodes=100, num_epitope_nodes=50, num_edges=300, embedding_dim=320):
-    """Create a synthetic bipartite TCR-Epitope graph."""
-    num_nodes = num_tcr_nodes + num_epitope_nodes
-    
-    # Random node features
-    x = torch.randn(num_nodes, embedding_dim, dtype=torch.float32)
-    
-    # Random bipartite edges (TCR -> Epitope)
-    edge_list = []
-    labels = []
-    for _ in range(num_edges):
-        tcr_idx = np.random.randint(0, num_tcr_nodes)
-        epi_idx = num_tcr_nodes + np.random.randint(0, num_epitope_nodes)
-        label = np.random.randint(0, 2)
-        edge_list.append([tcr_idx, epi_idx])
-        labels.append(label)
-    
-    edge_index = torch.tensor(edge_list, dtype=torch.long).t().contiguous()
-    y = torch.tensor(labels, dtype=torch.long)
-    
-    graph = Data(x=x, edge_index=edge_index, y=y, num_nodes=num_nodes)
-    return graph
+from codes.gnn.models import build_model   # codes/gnn/models.py
 
 
-def test_training_loop():
-    """Test a full training loop with synthetic data."""
-    print("Creating synthetic graph...")
-    graph = create_synthetic_graph(num_tcr_nodes=100, num_epitope_nodes=50, num_edges=300, embedding_dim=64)
-    
-    # Create loaders
-    train_loader = DataLoader([graph], batch_size=32, shuffle=True)
-    val_loader = DataLoader([graph], batch_size=32, shuffle=False)
-    
-    print(f"Graph: {graph.num_nodes} nodes, {graph.edge_index.shape[1]} edges")
-    print()
-    
-    # Build model
-    device = torch.device("cpu")
-    model = build_model(
-        "graphsage",
-        input_dim=64,
-        hidden_dim=32,
-        output_dim=16,
-        num_layers=2,
-    ).to(device)
-    
-    predictor = GNNLinkPredictor(embedding_dim=16, hidden_dim=16).to(device)
-    criterion = nn.BCELoss()
-    optimizer = torch.optim.Adam(
-        list(model.parameters()) + list(predictor.parameters()),
-        lr=0.001
+# ─────────────────────────────────────────────────────────────────────────────
+# SYNTHETIC GRAPH
+# ─────────────────────────────────────────────────────────────────────────────
+
+def make_synthetic_graph(
+    num_tcr  : int = 120,
+    num_epi  : int = 40,
+    num_edges: int = 300,
+    esm_dim  : int = 320,
+) -> HeteroData:
+    """
+    Random bipartite HeteroData that mirrors what the real pipeline produces:
+      - node types  : 'tcr', 'epitope'
+      - edge types  : ('tcr','binds','epitope') and ('epitope','rev_binds','tcr')
+      - features    : float32 tensors of shape (N, esm_dim)
+    """
+    data = HeteroData()
+    data["tcr"].x     = torch.randn(num_tcr, esm_dim)
+    data["epitope"].x = torch.randn(num_epi, esm_dim)
+
+    src = torch.randint(0, num_tcr, (num_edges,))
+    dst = torch.randint(0, num_epi, (num_edges,))
+    ei  = torch.stack([src, dst], dim=0)
+
+    data["tcr",     "binds",     "epitope"].edge_index = ei
+    data["epitope", "rev_binds", "tcr"    ].edge_index = ei.flip(0)
+    return data
+
+
+def make_supervision_edges(
+    num_tcr : int,
+    num_epi : int,
+    ei_pos  : torch.Tensor,
+    n       : int = 200,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Balanced pos + random-neg supervision edges for BCE."""
+    idx     = torch.randint(0, ei_pos.size(1), (n,))
+    pos_ei  = ei_pos[:, idx]
+    neg_ei  = torch.stack([
+        torch.randint(0, num_tcr, (n,)),
+        torch.randint(0, num_epi, (n,)),
+    ], dim=0)
+    eli    = torch.cat([pos_ei, neg_ei], dim=1)
+    labels = torch.cat([torch.ones(n), torch.zeros(n)])
+    return eli, labels
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# TESTS
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_sage_bilinear():
+    print("── SAGE + bilinear decoder ──")
+    NUM_TCR, NUM_EPI, ESM_DIM = 120, 40, 320
+    data = make_synthetic_graph(NUM_TCR, NUM_EPI, esm_dim=ESM_DIM)
+    eli, labels = make_supervision_edges(
+        NUM_TCR, NUM_EPI, data["tcr", "binds", "epitope"].edge_index
     )
-    
-    print(f"Model parameters: {sum(p.numel() for p in model.parameters() if p.requires_grad)}")
-    print(f"Predictor parameters: {sum(p.numel() for p in predictor.parameters() if p.requires_grad)}")
-    print()
-    
-    # Train one epoch
-    print("Training for 1 epoch...")
-    model.train()
-    predictor.train()
-    
-    for batch_idx, batch in enumerate(train_loader):
-        batch = batch.to(device)
-        optimizer.zero_grad()
-        
-        # Forward
-        node_emb = model(batch.x, batch.edge_index)
-        
-        # Simple link prediction: average TCR and epitope embeddings
-        edge_list = batch.edge_index
-        tcr_emb = node_emb[edge_list[0]]
-        epi_emb = node_emb[edge_list[1]]
-        
-        logits = predictor(tcr_emb, epi_emb)
-        labels = batch.y.unsqueeze(1).float()
-        
-        loss = criterion(logits, labels)
-        loss.backward()
-        optimizer.step()
-        
-        print(f"  Batch {batch_idx}: loss={loss.item():.4f}")
-    
-    # Validation
-    print("\nValidating...")
-    model.eval()
-    predictor.eval()
-    
-    all_preds = []
-    all_labels = []
-    
-    with torch.no_grad():
-        for batch in val_loader:
-            batch = batch.to(device)
-            node_emb = model(batch.x, batch.edge_index)
-            edge_list = batch.edge_index
-            tcr_emb = node_emb[edge_list[0]]
-            epi_emb = node_emb[edge_list[1]]
-            logits = predictor(tcr_emb, epi_emb)
-            all_preds.extend(logits.cpu().numpy().flatten())
-            all_labels.extend(batch.y.numpy())
-    
-    all_preds = np.array(all_preds)
-    all_labels = np.array(all_labels)
-    
-    auc = roc_auc_score(all_labels, all_preds)
-    print(f"  Validation AUC: {auc:.4f}")
-    print()
-    print("✅ Training pipeline works!")
 
+    cfg = {"model": {
+        "esm_dim": ESM_DIM, "hidden_dim": 64, "out_dim": 32,
+        "n_rounds": 2, "encoder_type": "sage", "decoder_type": "bilinear",
+        "dropout": 0.1,
+    }}
+    model     = build_model(cfg)
+    optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
+
+    # training step
+    model.train()
+    logits = model(data, eli)
+    loss   = F.binary_cross_entropy_with_logits(logits, labels)
+    loss.backward()
+    optimizer.step()
+    print(f"  train loss : {loss.item():.4f}")
+
+    # eval step
+    model.eval()
+    with torch.no_grad():
+        logits = model(data, eli)
+    probs = torch.sigmoid(logits).numpy()
+    auc   = roc_auc_score(labels.numpy(), probs)
+    print(f"  AUC (random data ≈ 0.5): {auc:.4f}")
+    print(f"  Parameters : {model.count_parameters():,}")
+    print("  ✅ passed\n")
+
+
+def test_gat_dot():
+    print("── GAT + dot-product decoder ──")
+    NUM_TCR, NUM_EPI, ESM_DIM = 80, 30, 320
+    data = make_synthetic_graph(NUM_TCR, NUM_EPI, esm_dim=ESM_DIM)
+    eli, labels = make_supervision_edges(
+        NUM_TCR, NUM_EPI, data["tcr", "binds", "epitope"].edge_index
+    )
+
+    cfg = {"model": {
+        "esm_dim": ESM_DIM, "hidden_dim": 32, "out_dim": 16,
+        "n_rounds": 2, "encoder_type": "gat", "decoder_type": "dot",
+        "n_heads": 2, "dropout": 0.1,
+    }}
+    model = build_model(cfg)
+    model.train()
+    logits = model(data, eli)
+    loss   = F.binary_cross_entropy_with_logits(logits, labels)
+    loss.backward()
+    print(f"  train loss : {loss.item():.4f}")
+    print(f"  Parameters : {model.count_parameters():,}")
+    print("  ✅ passed\n")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# MAIN
+# ─────────────────────────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
-    test_training_loop()
+    print("=" * 50)
+    print("  GNN smoke test — synthetic HeteroData")
+    print("=" * 50 + "\n")
+    test_sage_bilinear()
+    test_gat_dot()
+    print("All tests passed ✅")

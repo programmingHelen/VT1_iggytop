@@ -1,410 +1,484 @@
 """
-train.py
-========
+codes/gnn/train.py
+==================
 Training script for TCR–Epitope GNN baseline.
+
+Data layout expected
+--------------------
+  outputs/outputs_v2/shap_data.pkl
+      X_test_tcr   : np.ndarray  (N, 320)   ESM2 CDR3b embeddings
+      X_test_epi   : np.ndarray  (N, 320)   ESM2 epitope embeddings
+      df_test_meta : pd.DataFrame  columns: [cdr3b, epitope, label,
+                                             antigen_species, source, MHC_class]
+      y_test       : np.ndarray  (N,)  int64  0=negative  1=positive
 
 Usage
 -----
-  # quick smoke test (one batch):
-  python train.py --config configs/sage_dot.yaml --mode one_batch
+  # smoke test — one forward/backward pass, no MLflow:
+  python -m codes.gnn.train --mode one_batch
 
   # full training:
-  python train.py --config configs/sage_dot.yaml --mode train
+  python -m codes.gnn.train
 
-  # override any config value via CLI:
-  python train.py --config configs/gat_mlp.yaml --mode train training.epochs=10
-
-Pipeline
---------
-  1. Load shap_data.pkl  (X_test_tcr, X_test_epi, df_test_meta, y_test)
-  2. Build bipartite HeteroData graph from positive pairs
-  3. Split edges into train / val / test (by epitope to avoid leakage)
-  4. Add negative edges by random sampling
-  5. Train GNN with BCE loss, Adam optimizer, early stopping
-  6. Evaluate: AUC, AUPR, F1, accuracy
-  7. Log everything to MLflow
+  # override config values:
+  python -m codes.gnn.train --config codes/gnn/configs/sage_bilinear.yaml training.epochs=20
 """
 
-import os
-import sys
+from __future__ import annotations
+
+import argparse
 import pickle
 import random
-import logging
-import argparse
 from pathlib import Path
-from typing import Tuple, Dict
+from typing import Dict, Tuple
 
-import yaml
 import numpy as np
-import pandas as pd
 import torch
 import torch.nn.functional as F
-from torch_geometric.data import HeteroData
-from torch_geometric.transforms import RandomLinkSplit
-from sklearn.model_selection import GroupShuffleSplit
+import yaml
 from sklearn.metrics import (
-    roc_auc_score, average_precision_score,
-    f1_score, accuracy_score,
+    accuracy_score,
+    average_precision_score,
+    f1_score,
+    roc_auc_score,
 )
-import mlflow
-import mlflow.pytorch
-import subprocess
+from torch_geometric.data import HeteroData
 
-from models import build_model
+from codes.gnn.models import TCREpitopeGNN, build_model
+
+# ── optional MLflow ────────────────────────────────────────────────────────
+try:
+    import mlflow
+    MLFLOW_AVAILABLE = True
+except ImportError:
+    MLFLOW_AVAILABLE = False
 
 # ─────────────────────────────────────────────────────────────────────────────
-# LOGGING
+# DEFAULT CONFIG  (used when no --config yaml is given)
 # ─────────────────────────────────────────────────────────────────────────────
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s | %(levelname)s | %(message)s",
-    datefmt="%H:%M:%S",
-)
-log = logging.getLogger(__name__)
+DEFAULT_CFG: dict = {
+    "seed": 42,
+    "experiment_name": "tcr_epitope_gnn",
+    "data": {
+        "path":       "outputs/outputs_v2/shap_data.pkl",
+        "val_ratio":  0.10,
+        "test_ratio": 0.10,
+    },
+    "model": {
+        "esm_dim":      320,
+        "hidden_dim":   256,
+        "out_dim":      128,
+        "n_rounds":     2,
+        "encoder_type": "sage",
+        "decoder_type": "bilinear",
+        "n_heads":      4,
+        "dropout":      0.1,
+    },
+    "training": {
+        "epochs":       50,
+        "lr":           1e-3,
+        "weight_decay": 1e-4,
+        "patience":     10,
+    },
+}
 
 
 # ─────────────────────────────────────────────────────────────────────────────
 # REPRODUCIBILITY
 # ─────────────────────────────────────────────────────────────────────────────
 
-def set_seed(seed: int):
+def set_seed(seed: int = 42):
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
-    torch.cuda.manual_seed_all(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# 1. CONFIG LOADING
+# DATA LOADING
 # ─────────────────────────────────────────────────────────────────────────────
 
-def load_config(path: str, overrides: list) -> dict:
+def load_data(data_path: str) -> Tuple[np.ndarray, np.ndarray, "pd.DataFrame", np.ndarray]:
     """
-    Load YAML config and apply CLI overrides.
-    Override syntax: key.subkey=value  (e.g. training.epochs=20)
+    Load shap_data.pkl.
+
+    Returns
+    -------
+    X_tcr : (N, 320)   ESM2 embeddings for CDR3b sequences
+    X_epi : (N, 320)   ESM2 embeddings for epitope sequences
+    meta  : DataFrame  columns include 'cdr3b' and 'epitope'
+    y     : (N,)       int64  0=negative  1=positive
     """
-    with open(path) as f:
-        cfg = yaml.safe_load(f)
-
-    for override in overrides:
-        key_path, value = override.split("=", 1)
-        keys = key_path.strip().split(".")
-        d = cfg
-        for k in keys[:-1]:
-            d = d.setdefault(k, {})
-        # try to cast to int/float/bool, else keep string
-        for cast in (int, float):
-            try:
-                value = cast(value)
-                break
-            except ValueError:
-                pass
-        if value == "true":  value = True
-        if value == "false": value = False
-        d[keys[-1]] = value
-
-    return cfg
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# 2. DATA LOADING & GRAPH CONSTRUCTION
-# ─────────────────────────────────────────────────────────────────────────────
-
-def load_pickle(path: str) -> dict:
-    log.info(f"Loading {path} ...")
+    path = Path(data_path)
+    if not path.exists():
+        raise FileNotFoundError(
+            f"shap_data.pkl not found at '{path}'. "
+            "Expected location: outputs/outputs_v2/shap_data.pkl"
+        )
     with open(path, "rb") as f:
-        return pickle.load(f)
+        bundle = pickle.load(f)
 
+    X_tcr = bundle["X_test_tcr"]    # (N, 320)
+    X_epi = bundle["X_test_epi"]    # (N, 320)
+    meta  = bundle["df_test_meta"]  # cdr3b | epitope | label | ...
+    y     = bundle["y_test"]        # (N,)  int64
 
-def build_graph(sd: dict, cfg: dict, device: torch.device) -> Tuple[HeteroData, dict]:
-    """
-    Build a bipartite HeteroData graph from the shap_data pickle.
-
-    Nodes:
-      - TCR nodes:     unique CDR3β sequences, features = ESM2 TCR embedding
-      - Epitope nodes: unique epitope sequences, features = ESM2 epi embedding
-
-    Edges:
-      - ("tcr", "binds", "epitope"): positive pairs only (label == 1)
-      - Negative edges are added during training by RandomLinkSplit
-
-    Returns:
-      data     : HeteroData graph
-      node_maps: dicts mapping sequence string → node index
-    """
-    meta = sd["df_test_meta"]
-    positives = meta[meta["label"] == 1].reset_index(drop=True)
-
-    log.info(f"  Positive pairs: {len(positives)}")
-
-    # ── build unique node sets ────────────────────────────────────────────────
-    tcr_seqs = positives["cdr3b"].unique().tolist()
-    epi_seqs = positives["epitope"].unique().tolist()
-
-    tcr_map = {s: i for i, s in enumerate(tcr_seqs)}
-    epi_map = {s: i for i, s in enumerate(epi_seqs)}
-
-    log.info(f"  TCR nodes     : {len(tcr_seqs)}")
-    log.info(f"  Epitope nodes : {len(epi_seqs)}")
-
-    # ── node features from embeddings ─────────────────────────────────────────
-    # Build lookup: sequence string → ESM2 embedding vector
-    all_tcr_seqs  = meta["cdr3b"].values
-    all_epi_seqs  = meta["epitope"].values
-    X_tcr_all     = sd["X_test_tcr"]   # (N, 320)
-    X_epi_all     = sd["X_test_epi"]   # (N, 320)
-
-    tcr_emb_lookup: Dict[str, np.ndarray] = {}
-    epi_emb_lookup: Dict[str, np.ndarray] = {}
-    for i, (t, e) in enumerate(zip(all_tcr_seqs, all_epi_seqs)):
-        if t not in tcr_emb_lookup:
-            tcr_emb_lookup[t] = X_tcr_all[i]
-        if e not in epi_emb_lookup:
-            epi_emb_lookup[e] = X_epi_all[i]
-
-    tcr_feat = torch.tensor(
-        np.stack([tcr_emb_lookup[s] for s in tcr_seqs]), dtype=torch.float32
-    )
-    epi_feat = torch.tensor(
-        np.stack([epi_emb_lookup[s] for s in epi_seqs]), dtype=torch.float32
-    )
-
-    # ── edge index ────────────────────────────────────────────────────────────
-    src = torch.tensor([tcr_map[r] for r in positives["cdr3b"]], dtype=torch.long)
-    dst = torch.tensor([epi_map[r] for r in positives["epitope"]], dtype=torch.long)
-
-    # ── assemble HeteroData ───────────────────────────────────────────────────
-    data = HeteroData()
-    data["tcr"].x                              = tcr_feat
-    data["epitope"].x                          = epi_feat
-    data["tcr", "binds", "epitope"].edge_index = torch.stack([src, dst])
-
-    # add reverse edges so message can flow both ways
-    data["epitope", "rev_binds", "tcr"].edge_index = torch.stack([dst, src])
-
-    log.info(f"  Graph edges   : {src.size(0)}")
-
-    return data.to(device), {"tcr": tcr_map, "epitope": epi_map}
-
-
-def split_edges(data: HeteroData, cfg: dict) -> Tuple[HeteroData, HeteroData, HeteroData]:
-    """
-    Split graph edges into train / val / test using RandomLinkSplit.
-    Negative edges are added automatically (ratio controlled by neg_sampling_ratio).
-    """
-    split_cfg = cfg["data"]
-    transform = RandomLinkSplit(
-        num_val              = split_cfg["val_frac"],
-        num_test             = split_cfg["test_frac"],
-        neg_sampling_ratio   = split_cfg["neg_sampling_ratio"],
-        edge_types           = [("tcr", "binds", "epitope")],
-        rev_edge_types       = [("epitope", "rev_binds", "tcr")],
-        is_undirected        = False,
-        add_negative_train_samples = True,
-    )
-    train_data, val_data, test_data = transform(data)
-    log.info(
-        f"  Train edges: {train_data['tcr','binds','epitope'].edge_label.size(0)} | "
-        f"Val: {val_data['tcr','binds','epitope'].edge_label.size(0)} | "
-        f"Test: {test_data['tcr','binds','epitope'].edge_label.size(0)}"
-    )
-    return train_data, val_data, test_data
+    print(f"  Loaded {len(y):,} pairs  |  positives: {y.sum():,}  |  negatives: {(y==0).sum():,}")
+    return X_tcr, X_epi, meta, y
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# 3. TRAIN / EVAL FUNCTIONS
+# GRAPH CONSTRUCTION
 # ─────────────────────────────────────────────────────────────────────────────
 
-def train_step(model, data, optimizer, device) -> float:
-    model.train()
-    optimizer.zero_grad()
+def build_hetero_graph(
+    X_tcr: np.ndarray,
+    X_epi: np.ndarray,
+    meta : "pd.DataFrame",
+    y    : np.ndarray,
+) -> HeteroData:
+    """
+    Build a bipartite HeteroData graph from POSITIVE pairs only.
 
-    edge_label_index = data["tcr", "binds", "epitope"].edge_label_index.to(device)
-    edge_label       = data["tcr", "binds", "epitope"].edge_label.float().to(device)
+    Node deduplication
+    ------------------
+    The same CDR3b or epitope string can appear in many rows.
+    We deduplicate so each unique sequence becomes one node;
+    its feature vector is the mean of all its row embeddings.
 
-    logits = model(data, edge_label_index)
-    loss   = F.binary_cross_entropy_with_logits(logits, edge_label)
+    Edge construction
+    -----------------
+    One directed edge per unique positive (CDR3b, epitope) pair.
+    Reverse edges are added for bidirectional message passing.
+    Negative edges are added later during the train/val/test split.
+    """
+    pos_mask = y == 1
+    tcr_feats_pos = X_tcr[pos_mask]   # (P, 320)
+    epi_feats_pos = X_epi[pos_mask]   # (P, 320)
+    meta_pos      = meta[pos_mask].reset_index(drop=True)
 
-    loss.backward()
-    torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-    optimizer.step()
+    # ── unique TCR (CDR3b) nodes ──────────────────────────────────────────
+    tcr_seqs              = meta_pos["cdr3b"].values
+    unique_tcr, tcr_inv   = np.unique(tcr_seqs, return_inverse=True)
+    tcr_x                 = np.zeros((len(unique_tcr), X_tcr.shape[1]), dtype=np.float32)
+    tcr_counts            = np.zeros(len(unique_tcr), dtype=np.int64)
+    for i, idx in enumerate(tcr_inv):
+        tcr_x[idx]      += tcr_feats_pos[i]
+        tcr_counts[idx] += 1
+    tcr_x /= tcr_counts[:, None]
 
-    return loss.item()
+    # ── unique Epitope nodes ──────────────────────────────────────────────
+    epi_seqs              = meta_pos["epitope"].values
+    unique_epi, epi_inv   = np.unique(epi_seqs, return_inverse=True)
+    epi_x                 = np.zeros((len(unique_epi), X_epi.shape[1]), dtype=np.float32)
+    epi_counts            = np.zeros(len(unique_epi), dtype=np.int64)
+    for i, idx in enumerate(epi_inv):
+        epi_x[idx]      += epi_feats_pos[i]
+        epi_counts[idx] += 1
+    epi_x /= epi_counts[:, None]
+
+    # ── edges ─────────────────────────────────────────────────────────────
+    src        = torch.tensor(tcr_inv, dtype=torch.long)
+    dst        = torch.tensor(epi_inv, dtype=torch.long)
+    edge_index = torch.stack([src, dst], dim=0)   # (2, P)
+
+    data                   = HeteroData()
+    data["tcr"].x          = torch.from_numpy(tcr_x)
+    data["epitope"].x      = torch.from_numpy(epi_x)
+    data["epitope"].name   = unique_epi   # used by split_by_epitope
+
+    data["tcr",     "binds",     "epitope"].edge_index = edge_index
+    data["epitope", "rev_binds", "tcr"    ].edge_index = edge_index.flip(0)
+
+    print(
+        f"  Graph  →  TCR nodes: {len(unique_tcr):,} | "
+        f"Epitope nodes: {len(unique_epi):,} | "
+        f"Positive edges: {edge_index.size(1):,}"
+    )
+    return data
 
 
-@torch.no_grad()
-def evaluate(model, data, device) -> dict:
-    model.eval()
+# ─────────────────────────────────────────────────────────────────────────────
+# EDGE SPLIT  (by epitope — prevents leakage)
+# ─────────────────────────────────────────────────────────────────────────────
 
-    edge_label_index = data["tcr", "binds", "epitope"].edge_label_index.to(device)
-    edge_label       = data["tcr", "binds", "epitope"].edge_label.float().cpu().numpy()
+def split_by_epitope(
+    data      : HeteroData,
+    val_ratio : float = 0.10,
+    test_ratio: float = 0.10,
+    seed      : int   = 42,
+) -> Tuple[HeteroData, HeteroData, HeteroData]:
+    """
+    Split edges so epitopes in val/test never appear in train.
+    Each returned HeteroData has:
+        .edge_label_index  (2, E_pos + E_neg)
+        .edge_label        (E_pos + E_neg,)   float32
+    Message-passing edges always use only the train positives.
+    """
+    rng       = np.random.default_rng(seed)
+    n_epi     = len(data["epitope"].name)
+    idx       = rng.permutation(n_epi)
+    n_test    = max(1, int(n_epi * test_ratio))
+    n_val     = max(1, int(n_epi * val_ratio))
 
-    logits = model(data, edge_label_index).cpu().numpy()
-    probs  = 1 / (1 + np.exp(-logits))   # sigmoid
-    preds  = (probs >= 0.5).astype(int)
+    test_set  = set(idx[:n_test].tolist())
+    val_set   = set(idx[n_test: n_test + n_val].tolist())
 
+    edge_index = data["tcr", "binds", "epitope"].edge_index   # (2, E)
+    epi_idx    = edge_index[1].numpy()
+
+    train_mask = np.array([e not in test_set and e not in val_set for e in epi_idx])
+    val_mask   = np.array([e in val_set  for e in epi_idx])
+    test_mask  = np.array([e in test_set for e in epi_idx])
+
+    N_tcr = data["tcr"].x.size(0)
+    N_epi = data["epitope"].x.size(0)
+
+    def _make(mask: np.ndarray) -> HeteroData:
+        d = HeteroData()
+        d["tcr"].x     = data["tcr"].x
+        d["epitope"].x = data["epitope"].x
+        # message-passing: train positives only (always)
+        d["tcr",     "binds",     "epitope"].edge_index = edge_index[:, train_mask]
+        d["epitope", "rev_binds", "tcr"    ].edge_index = edge_index[:, train_mask].flip(0)
+        # supervision edges for this split
+        pos_ei     = edge_index[:, mask]
+        n_pos      = pos_ei.size(1)
+        neg_src    = torch.randint(0, N_tcr, (n_pos,))
+        neg_dst    = torch.randint(0, N_epi, (n_pos,))
+        neg_ei     = torch.stack([neg_src, neg_dst], dim=0)
+        d.edge_label_index = torch.cat([pos_ei, neg_ei],              dim=1)
+        d.edge_label       = torch.cat([torch.ones(n_pos), torch.zeros(n_pos)]).float()
+        return d
+
+    train_d = _make(train_mask)
+    val_d   = _make(val_mask)
+    test_d  = _make(test_mask)
+
+    print(
+        f"  Split  →  train edges: {train_d.edge_label_index.size(1):,} | "
+        f"val: {val_d.edge_label_index.size(1):,} | "
+        f"test: {test_d.edge_label_index.size(1):,}"
+    )
+    return train_d, val_d, test_d
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# METRICS
+# ─────────────────────────────────────────────────────────────────────────────
+
+def compute_metrics(logits: torch.Tensor, labels: torch.Tensor) -> Dict[str, float]:
+    probs  = torch.sigmoid(logits).detach().cpu().numpy()
+    y_true = labels.detach().cpu().numpy().astype(int)
+    y_pred = (probs >= 0.5).astype(int)
+    has_both = len(np.unique(y_true)) > 1
     return {
-        "loss"     : float(F.binary_cross_entropy_with_logits(
-                         torch.tensor(logits), torch.tensor(edge_label)).item()),
-        "auc"      : roc_auc_score(edge_label, probs),
-        "aupr"     : average_precision_score(edge_label, probs),
-        "f1"       : f1_score(edge_label, preds, zero_division=0),
-        "accuracy" : accuracy_score(edge_label, preds),
+        "auc":      roc_auc_score(y_true, probs)           if has_both else 0.0,
+        "aupr":     average_precision_score(y_true, probs) if has_both else 0.0,
+        "f1":       f1_score(y_true, y_pred, zero_division=0),
+        "accuracy": accuracy_score(y_true, y_pred),
     }
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# 4. FULL TRAINING LOOP
+# TRAIN / EVAL STEPS
 # ─────────────────────────────────────────────────────────────────────────────
 
-def train(cfg: dict):
-    set_seed(cfg["training"]["seed"])
+def train_step(
+    model    : TCREpitopeGNN,
+    data     : HeteroData,
+    optimizer: torch.optim.Optimizer,
+    device   : torch.device,
+) -> float:
+    model.train()
+    optimizer.zero_grad()
+    data   = data.to(device)
+    logits = model(data, data.edge_label_index)
+    loss   = F.binary_cross_entropy_with_logits(logits, data.edge_label)
+    loss.backward()
+    torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+    optimizer.step()
+    return loss.item()
+
+
+@torch.no_grad()
+def eval_step(
+    model : TCREpitopeGNN,
+    data  : HeteroData,
+    device: torch.device,
+) -> Tuple[float, Dict[str, float]]:
+    model.eval()
+    data    = data.to(device)
+    logits  = model(data, data.edge_label_index)
+    loss    = F.binary_cross_entropy_with_logits(logits, data.edge_label).item()
+    metrics = compute_metrics(logits, data.edge_label)
+    return loss, metrics
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# MAIN TRAINING LOOP
+# ─────────────────────────────────────────────────────────────────────────────
+
+def train(cfg: dict, mode: str = "train", no_mlflow: bool = False):
+    set_seed(cfg.get("seed", 42))
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    log.info(f"Device: {device}")
+    print(f"\nDevice: {device}")
 
-    # ── MLflow ────────────────────────────────────────────────────────────────
-    subprocess.run(["mlflow", "db", "upgrade", cfg["mlflow"]["uri"]],
-                   capture_output=True)
-    mlflow.set_tracking_uri(cfg["mlflow"]["uri"])
-    mlflow.set_experiment(cfg["mlflow"]["experiment"])
+    # ── data ──────────────────────────────────────────────────────────────
+    print("\n[1/3] Loading data ...")
+    X_tcr, X_epi, meta, y = load_data(cfg["data"]["path"])
 
-    with mlflow.start_run(run_name=cfg["mlflow"].get("run_name", "gnn_baseline")):
+    print("\n[2/3] Building graph ...")
+    graph = build_hetero_graph(X_tcr, X_epi, meta, y)
+    train_data, val_data, test_data = split_by_epitope(
+        graph,
+        val_ratio  = cfg["data"].get("val_ratio",  0.10),
+        test_ratio = cfg["data"].get("test_ratio",  0.10),
+        seed       = cfg.get("seed", 42),
+    )
+
+    # ── model ─────────────────────────────────────────────────────────────
+    print("\n[3/3] Building model ...")
+    model = build_model(cfg).to(device)
+    print(f"  Parameters: {model.count_parameters():,}")
+
+    t_cfg     = cfg["training"]
+    optimizer = torch.optim.Adam(
+        model.parameters(),
+        lr           = t_cfg.get("lr", 1e-3),
+        weight_decay = t_cfg.get("weight_decay", 1e-4),
+    )
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+        optimizer,
+        T_max   = t_cfg.get("epochs", 50),
+        eta_min = t_cfg.get("lr", 1e-3) * 0.01,
+    )
+
+    # ── one_batch smoke test ───────────────────────────────────────────────
+    if mode == "one_batch":
+        loss = train_step(model, train_data, optimizer, device)
+        print(f"\nOne-batch loss: {loss:.4f}  ✅")
+        return
+
+    # ── MLflow ────────────────────────────────────────────────────────────
+    use_mlflow = MLFLOW_AVAILABLE and not no_mlflow
+    if use_mlflow:
+        mlflow.set_tracking_uri(f"sqlite:///outputs/mlflow.db")
+        mlflow.set_experiment(cfg.get("experiment_name", "tcr_epitope_gnn"))
+        mlflow.start_run()
         mlflow.log_params({
-            "encoder"   : cfg["model"]["encoder_type"],
-            "decoder"   : cfg["model"]["decoder_type"],
-            "hidden_dim": cfg["model"]["hidden_dim"],
-            "out_dim"   : cfg["model"]["out_dim"],
-            "n_layers"  : cfg["model"]["n_layers"],
-            "dropout"   : cfg["model"]["dropout"],
-            "lr"        : cfg["training"]["lr"],
-            "epochs"    : cfg["training"]["epochs"],
-            "patience"  : cfg["training"]["patience"],
+            "encoder_type": cfg["model"]["encoder_type"],
+            "decoder_type": cfg["model"].get("decoder_type", "bilinear"),
+            "hidden_dim":   cfg["model"]["hidden_dim"],
+            "out_dim":      cfg["model"]["out_dim"],
+            "n_rounds":     cfg["model"].get("n_rounds", 2),
+            "lr":           t_cfg.get("lr", 1e-3),
+            "epochs":       t_cfg.get("epochs", 50),
         })
 
-        # ── load data & build graph ───────────────────────────────────────────
-        sd           = load_pickle(cfg["data"]["shap_pkl"])
-        data, maps   = build_graph(sd, cfg, device)
-        train_d, val_d, test_d = split_edges(data, cfg)
+    # ── training loop ─────────────────────────────────────────────────────
+    patience      = t_cfg.get("patience", 10)
+    best_val_auc  = 0.0
+    epochs_no_imp = 0
+    best_state    = None
 
-        # ── model ─────────────────────────────────────────────────────────────
-        model = build_model(cfg).to(device)
-        log.info(f"Model parameters: {model.count_parameters():,}")
-        mlflow.log_param("n_params", model.count_parameters())
+    print("\n── Training ──")
+    for epoch in range(1, t_cfg.get("epochs", 50) + 1):
+        train_loss           = train_step(model, train_data, optimizer, device)
+        val_loss, val_metrics = eval_step(model, val_data, device)
+        scheduler.step()
 
-        optimizer = torch.optim.Adam(
-            model.parameters(),
-            lr           = cfg["training"]["lr"],
-            weight_decay = cfg["training"]["weight_decay"],
+        print(
+            f"Epoch {epoch:03d} | "
+            f"train_loss={train_loss:.4f} | "
+            f"val_loss={val_loss:.4f} | "
+            f"val_auc={val_metrics['auc']:.4f} | "
+            f"val_aupr={val_metrics['aupr']:.4f} | "
+            f"val_f1={val_metrics['f1']:.4f}"
         )
-        scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
-            optimizer, mode="max", factor=0.5,
-            patience=cfg["training"]["lr_patience"],
-        )
 
-        # ── training loop ─────────────────────────────────────────────────────
-        best_auc       = 0.0
-        patience_count = 0
-        best_ckpt      = Path(cfg["training"]["checkpoint_dir"]) / "best_model.pt"
-        best_ckpt.parent.mkdir(parents=True, exist_ok=True)
-
-        for epoch in range(1, cfg["training"]["epochs"] + 1):
-            train_loss = train_step(model, train_d, optimizer, device)
-            val_m      = evaluate(model, val_d, device)
-
-            scheduler.step(val_m["auc"])
-            lr_now = optimizer.param_groups[0]["lr"]
-
-            log.info(
-                f"Epoch {epoch:3d}/{cfg['training']['epochs']} | "
-                f"train_loss={train_loss:.4f} | "
-                f"val_auc={val_m['auc']:.4f} | "
-                f"val_aupr={val_m['aupr']:.4f} | "
-                f"lr={lr_now:.2e}"
+        if use_mlflow:
+            mlflow.log_metrics(
+                {"train_loss": train_loss, "val_loss": val_loss,
+                 **{f"val_{k}": v for k, v in val_metrics.items()}},
+                step=epoch,
             )
 
-            mlflow.log_metrics({
-                "train_loss": train_loss,
-                "val_auc"   : val_m["auc"],
-                "val_aupr"  : val_m["aupr"],
-                "val_f1"    : val_m["f1"],
-                "val_acc"   : val_m["accuracy"],
-                "lr"        : lr_now,
-            }, step=epoch)
+        if val_metrics["auc"] > best_val_auc:
+            best_val_auc  = val_metrics["auc"]
+            best_state    = {k: v.cpu().clone() for k, v in model.state_dict().items()}
+            epochs_no_imp = 0
+        else:
+            epochs_no_imp += 1
+            if epochs_no_imp >= patience:
+                print(f"Early stopping at epoch {epoch}  (best val AUC={best_val_auc:.4f})")
+                break
 
-            if val_m["auc"] > best_auc:
-                best_auc       = val_m["auc"]
-                patience_count = 0
-                torch.save(model.state_dict(), best_ckpt)
-                log.info(f"  ✓ New best AUC={best_auc:.4f}")
-            else:
-                patience_count += 1
-                if patience_count >= cfg["training"]["patience"]:
-                    log.info(f"Early stopping at epoch {epoch}")
-                    break
+    # ── test ──────────────────────────────────────────────────────────────
+    if best_state is not None:
+        model.load_state_dict(best_state)
 
-        # ── test evaluation ───────────────────────────────────────────────────
-        model.load_state_dict(torch.load(best_ckpt, map_location=device))
-        test_m = evaluate(model, test_d, device)
+    _, test_metrics = eval_step(model, test_data, device)
+    print("\n── Test results ──")
+    for k, v in test_metrics.items():
+        print(f"  {k:10s}: {v:.4f}")
 
-        log.info("=" * 55)
-        log.info("TEST RESULTS")
-        for k, v in test_m.items():
-            log.info(f"  {k:<12}: {v:.4f}")
-        log.info("=" * 55)
+    # save best model
+    out_dir = Path("outputs/gnn_models")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    enc = cfg["model"]["encoder_type"]
+    dec = cfg["model"].get("decoder_type", "bilinear")
+    save_path = out_dir / f"best_{enc}_{dec}.pt"
+    torch.save(best_state or model.state_dict(), save_path)
+    print(f"\n  Model saved → {save_path}")
 
-        mlflow.log_metrics({f"test_{k}": v for k, v in test_m.items()})
-        mlflow.pytorch.log_model(model, artifact_path="gnn_model")
-        mlflow.log_artifact(str(best_ckpt))
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# 5. SMOKE TEST — one batch only
-# ─────────────────────────────────────────────────────────────────────────────
-
-def one_batch_test(cfg: dict):
-    """
-    Run one forward + backward pass to verify the pipeline end-to-end.
-    Does NOT log to MLflow. Finishes in seconds.
-    """
-    log.info("=== ONE-BATCH SMOKE TEST ===")
-    set_seed(cfg["training"]["seed"])
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-
-    sd           = load_pickle(cfg["data"]["shap_pkl"])
-    data, _      = build_graph(sd, cfg, device)
-    train_d, val_d, _ = split_edges(data, cfg)
-
-    model     = build_model(cfg).to(device)
-    optimizer = torch.optim.Adam(model.parameters(), lr=cfg["training"]["lr"])
-
-    loss = train_step(model, train_d, optimizer, device)
-    val_m = evaluate(model, val_d, device)
-
-    log.info(f"  Parameters: {model.count_parameters():,}")
-    log.info(f"  Train loss: {loss:.4f}")
-    log.info(f"  Val AUC   : {val_m['auc']:.4f}")
-    log.info("Smoke test PASSED ✓")
+    if use_mlflow:
+        mlflow.log_metrics({f"test_{k}": v for k, v in test_metrics.items()})
+        mlflow.log_artifact(str(save_path))
+        mlflow.end_run()
 
 
 # ─────────────────────────────────────────────────────────────────────────────
 # CLI
 # ─────────────────────────────────────────────────────────────────────────────
 
+def _apply_overrides(cfg: dict, overrides: list[str]) -> dict:
+    for ov in overrides:
+        key, _, val_str = ov.partition("=")
+        keys = key.split(".")
+        d = cfg
+        for k in keys[:-1]:
+            d = d.setdefault(k, {})
+        for cast in (int, float):
+            try:
+                val_str = cast(val_str); break  # noqa: E701
+            except (ValueError, TypeError):
+                pass
+        if val_str == "true":  val_str = True   # noqa: E701
+        if val_str == "false": val_str = False  # noqa: E701
+        d[keys[-1]] = val_str
+    return cfg
+
+
+def _parse_args():
+    p = argparse.ArgumentParser(description="Train TCR–Epitope GNN")
+    p.add_argument("--config",    default=None,    help="Path to YAML config (optional)")
+    p.add_argument("--mode",      default="train", choices=["train", "one_batch"])
+    p.add_argument("--no-mlflow", action="store_true")
+    p.add_argument("overrides",   nargs="*",       help="key=value overrides, e.g. training.epochs=5")
+    return p.parse_args()
+
+
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="TCR–Epitope GNN training")
-    parser.add_argument("--config", required=True, help="Path to YAML config file")
-    parser.add_argument("--mode",   default="train",
-                        choices=["train", "one_batch"],
-                        help="'train' for full run, 'one_batch' for smoke test")
-    parser.add_argument("overrides", nargs="*",
-                        help="Config overrides: key.subkey=value")
-    args = parser.parse_args()
+    args = _parse_args()
 
-    cfg = load_config(args.config, args.overrides)
-    log.info(f"Config: {cfg}")
-
-    if args.mode == "one_batch":
-        one_batch_test(cfg)
+    if args.config:
+        with open(args.config) as f:
+            cfg = yaml.safe_load(f)
     else:
-        train(cfg)
+        cfg = DEFAULT_CFG
+
+    cfg = _apply_overrides(cfg, args.overrides)
+    train(cfg, mode=args.mode, no_mlflow=args.no_mlflow)

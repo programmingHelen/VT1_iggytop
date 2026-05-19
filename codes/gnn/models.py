@@ -1,118 +1,22 @@
 """
-models.py
-=========
-GNN models for TCR–Epitope binding prediction (link prediction on bipartite graph).
+codes/gnn/models.py
+===================
+GNN models for TCR–Epitope binding prediction.
+Importable as:  from iggytop.gnn.models import build_model
 
 Architecture
 ------------
-  Bipartite graph:
-    - TCR nodes   (features = ESM2 CDR3β embedding, 320-dim)
-    - Epitope nodes (features = ESM2 epitope embedding, 320-dim)
-    - Edges = known binding pairs (positive examples from training set)
-
-  Two encoder options:
-    - GraphSAGE: inductive, works on unseen nodes at test time
-    - GAT: attention-weighted aggregation over neighbours
-
-  Link prediction head:
-    - Dot product (fast, parameter-free)
-    - MLP (learnable, more expressive)
+1. Separate InputProjection per node type  (TCR ≠ Epitope feature space)
+2. AlternatingBipartiteEncoder  — n_rounds of TCR→Epitope then Epitope→TCR
+3. Residual connections from projected inputs (prevents representation collapse)
+4. DotProductDecoder  or  BilinearMLPDecoder  (asymmetric, learned interaction)
 """
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch_geometric.nn import SAGEConv, GATConv, to_hetero
+from torch_geometric.nn import SAGEConv, GATConv
 from torch_geometric.data import HeteroData
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# ENCODERS
-# ─────────────────────────────────────────────────────────────────────────────
-
-class SAGEEncoder(nn.Module):
-    """
-    GraphSAGE encoder for heterogeneous bipartite graph.
-    Aggregates neighbour embeddings via mean pooling.
-
-    Args:
-        in_dim    : input feature dimension (320 for ESM2 8M)
-        hidden_dim: hidden layer dimension
-        out_dim   : output embedding dimension
-        n_layers  : number of SAGE convolution layers
-        dropout   : dropout rate between layers
-    """
-    def __init__(self, in_dim: int, hidden_dim: int, out_dim: int,
-                 n_layers: int = 2, dropout: float = 0.1):
-        super().__init__()
-        self.dropout = dropout
-
-        dims = [in_dim] + [hidden_dim] * (n_layers - 1) + [out_dim]
-        self.convs = nn.ModuleList([
-            SAGEConv(dims[i], dims[i + 1])
-            for i in range(n_layers)
-        ])
-        self.norms = nn.ModuleList([
-            nn.LayerNorm(dims[i + 1])
-            for i in range(n_layers)
-        ])
-
-    def forward(self, x, edge_index):
-        # x can be a tuple (x_src, x_dst) for bipartite graphs
-        # SAGEConv handles this natively — output shape = x_dst.size(0)
-        for i, (conv, norm) in enumerate(zip(self.convs, self.norms)):
-            x_dst = x[1] if isinstance(x, tuple) else x
-            x = conv(x, edge_index)
-            x = norm(x)
-            if i < len(self.convs) - 1:
-                x = F.gelu(x)
-                x = F.dropout(x, p=self.dropout, training=self.training)
-                # after first layer, x is now a plain tensor (dst nodes only)
-        return x
-
-
-class GATEncoder(nn.Module):
-    """
-    Graph Attention Network encoder for heterogeneous bipartite graph.
-    Attention weights indicate which neighbours are most relevant.
-
-    Args:
-        in_dim    : input feature dimension
-        hidden_dim: hidden layer dimension
-        out_dim   : output embedding dimension
-        n_layers  : number of GAT convolution layers
-        n_heads   : number of attention heads per layer
-        dropout   : dropout rate
-    """
-    def __init__(self, in_dim: int, hidden_dim: int, out_dim: int,
-                 n_layers: int = 2, n_heads: int = 4, dropout: float = 0.1):
-        super().__init__()
-        self.dropout = dropout
-
-        self.convs = nn.ModuleList()
-        self.norms = nn.ModuleList()
-
-        for i in range(n_layers):
-            in_ch  = in_dim if i == 0 else hidden_dim * n_heads
-            out_ch = hidden_dim if i < n_layers - 1 else out_dim
-            heads  = n_heads  if i < n_layers - 1 else 1
-            concat = True     if i < n_layers - 1 else False
-
-            self.convs.append(GATConv(in_ch, out_ch, heads=heads,
-                                       concat=concat, dropout=dropout,
-                                       add_self_loops=False))
-            self.norms.append(nn.LayerNorm(out_ch * heads if concat else out_ch))
-
-    def forward(self, x, edge_index):
-        # x can be a tuple (x_src, x_dst) for bipartite graphs
-        # GATConv handles this natively — output shape = x_dst.size(0)
-        for i, (conv, norm) in enumerate(zip(self.convs, self.norms)):
-            x = conv(x, edge_index)
-            x = norm(x)
-            if i < len(self.convs) - 1:
-                x = F.gelu(x)
-                x = F.dropout(x, p=self.dropout, training=self.training)
-        return x
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -121,50 +25,181 @@ class GATEncoder(nn.Module):
 
 class InputProjection(nn.Module):
     """
-    Project raw ESM2 features to a common hidden dimension before GNN layers.
-    This allows TCR and epitope features (both 320-dim) to be projected
-    independently before message passing.
+    Two-layer MLP: Linear → LayerNorm → GELU → Dropout → Linear → LayerNorm.
+    Each node type gets its own independent instance.
     """
     def __init__(self, in_dim: int, out_dim: int, dropout: float = 0.1):
         super().__init__()
+        mid = max(out_dim, in_dim // 2)
         self.proj = nn.Sequential(
-            nn.Linear(in_dim, out_dim),
-            nn.LayerNorm(out_dim),
+            nn.Linear(in_dim, mid),
+            nn.LayerNorm(mid),
             nn.GELU(),
             nn.Dropout(dropout),
+            nn.Linear(mid, out_dim),
+            nn.LayerNorm(out_dim),
         )
 
-    def forward(self, x):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.proj(x)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# LINK PREDICTION HEADS
+# CONV BLOCKS
+# ─────────────────────────────────────────────────────────────────────────────
+
+class SAGEBlock(nn.Module):
+    """One SAGEConv step for bipartite message passing."""
+    def __init__(self, in_dim: int, out_dim: int, dropout: float = 0.1):
+        super().__init__()
+        self.conv    = SAGEConv(in_dim, out_dim)
+        self.norm    = nn.LayerNorm(out_dim)
+        self.dropout = dropout
+
+    def forward(
+        self,
+        x_src      : torch.Tensor,
+        x_dst      : torch.Tensor,
+        edge_index : torch.Tensor,
+    ) -> torch.Tensor:
+        size = (x_src.size(0), x_dst.size(0))
+        out  = self.conv((x_src, x_dst), edge_index, size=size)
+        out  = self.norm(out)
+        out  = F.gelu(out)
+        out  = F.dropout(out, p=self.dropout, training=self.training)
+        return out
+
+
+class GATBlock(nn.Module):
+    """One GATConv step for bipartite message passing."""
+    def __init__(
+        self,
+        in_dim : int,
+        out_dim: int,
+        n_heads: int   = 4,
+        concat : bool  = True,
+        dropout: float = 0.1,
+    ):
+        super().__init__()
+        self.conv = GATConv(
+            in_dim, out_dim,
+            heads          = n_heads,
+            concat         = concat,
+            dropout        = dropout,
+            add_self_loops = False,
+        )
+        out_size     = out_dim * n_heads if concat else out_dim
+        self.norm    = nn.LayerNorm(out_size)
+        self.dropout = dropout
+
+    def forward(
+        self,
+        x_src      : torch.Tensor,
+        x_dst      : torch.Tensor,
+        edge_index : torch.Tensor,
+    ) -> torch.Tensor:
+        size = (x_src.size(0), x_dst.size(0))
+        out  = self.conv((x_src, x_dst), edge_index, size=size)
+        out  = self.norm(out)
+        out  = F.gelu(out)
+        out  = F.dropout(out, p=self.dropout, training=self.training)
+        return out
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# ALTERNATING BIPARTITE ENCODER
+# ─────────────────────────────────────────────────────────────────────────────
+
+class AlternatingBipartiteEncoder(nn.Module):
+    """
+    n_rounds of alternating message passing:
+      Round r:  epi_h = Conv(tcr_h, epi_h, edge_fwd)
+                tcr_h = Conv(epi_h, tcr_h, edge_rev)
+    Residual connections from pre-message-passing projections are added at the end.
+    """
+    def __init__(
+        self,
+        hidden_dim  : int,
+        out_dim     : int,
+        encoder_type: str   = "sage",
+        n_rounds    : int   = 2,
+        n_heads     : int   = 4,
+        dropout     : float = 0.1,
+    ):
+        super().__init__()
+        self.n_rounds     = n_rounds
+        self.encoder_type = encoder_type
+        mid_dim           = out_dim * n_heads if encoder_type == "gat" else hidden_dim
+
+        self.tcr2epi = nn.ModuleList()
+        self.epi2tcr = nn.ModuleList()
+
+        for r in range(n_rounds):
+            is_last = (r == n_rounds - 1)
+            t_in    = hidden_dim if r == 0 else mid_dim
+            e_in    = hidden_dim if r == 0 else mid_dim
+
+            if encoder_type == "sage":
+                t_out = out_dim if is_last else hidden_dim
+                e_out = out_dim if is_last else hidden_dim
+                self.tcr2epi.append(SAGEBlock(t_in, e_out, dropout))
+                self.epi2tcr.append(SAGEBlock(e_in, t_out, dropout))
+
+            elif encoder_type == "gat":
+                concat = not is_last
+                self.tcr2epi.append(GATBlock(t_in, out_dim, n_heads, concat, dropout))
+                self.epi2tcr.append(GATBlock(e_in, out_dim, n_heads, concat, dropout))
+
+            else:
+                raise ValueError(f"encoder_type must be 'sage' or 'gat', got '{encoder_type}'")
+
+        self.tcr_res = (
+            nn.Linear(hidden_dim, out_dim, bias=False)
+            if hidden_dim != out_dim else nn.Identity()
+        )
+        self.epi_res = (
+            nn.Linear(hidden_dim, out_dim, bias=False)
+            if hidden_dim != out_dim else nn.Identity()
+        )
+
+    def forward(
+        self,
+        tcr_h   : torch.Tensor,
+        epi_h   : torch.Tensor,
+        edge_fwd: torch.Tensor,
+        edge_rev: torch.Tensor,
+    ):
+        tcr_res = self.tcr_res(tcr_h)
+        epi_res = self.epi_res(epi_h)
+        tcr_cur, epi_cur = tcr_h, epi_h
+
+        for r in range(self.n_rounds):
+            epi_new = self.tcr2epi[r](tcr_cur, epi_cur, edge_fwd)
+            tcr_new = self.epi2tcr[r](epi_cur, tcr_cur, edge_rev)
+            tcr_cur, epi_cur = tcr_new, epi_new
+
+        return tcr_cur + tcr_res, epi_cur + epi_res
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# DECODERS
 # ─────────────────────────────────────────────────────────────────────────────
 
 class DotProductDecoder(nn.Module):
-    """
-    Score a (TCR, epitope) pair by dot product of their embeddings.
-    Fast, parameter-free, symmetric.
-    """
-    def forward(self, tcr_emb, epi_emb):
-        return (tcr_emb * epi_emb).sum(dim=-1)   # (E,)
+    def forward(self, tcr_emb: torch.Tensor, epi_emb: torch.Tensor) -> torch.Tensor:
+        return (tcr_emb * epi_emb).sum(dim=-1)
 
 
-class MLPDecoder(nn.Module):
+class BilinearMLPDecoder(nn.Module):
     """
-    Score a (TCR, epitope) pair via MLP on concatenated embeddings.
-    More expressive than dot product; can learn asymmetric interactions.
-
-    Args:
-        in_dim  : 2 * node_embedding_dim
-        hidden_dim: MLP hidden size
-        dropout : dropout rate
+    score = MLP([tcr ; epi ; tcr⊙epi ; Bilinear(tcr,epi)])
     """
-    def __init__(self, in_dim: int, hidden_dim: int = 128, dropout: float = 0.1):
+    def __init__(self, emb_dim: int, hidden_dim: int = 128, dropout: float = 0.1):
         super().__init__()
+        self.bilinear = nn.Bilinear(emb_dim, emb_dim, emb_dim)
         self.mlp = nn.Sequential(
-            nn.Linear(in_dim, hidden_dim),
+            nn.Linear(emb_dim * 4, hidden_dim),
+            nn.LayerNorm(hidden_dim),
             nn.GELU(),
             nn.Dropout(dropout),
             nn.Linear(hidden_dim, hidden_dim // 2),
@@ -173,9 +208,11 @@ class MLPDecoder(nn.Module):
             nn.Linear(hidden_dim // 2, 1),
         )
 
-    def forward(self, tcr_emb, epi_emb):
-        x = torch.cat([tcr_emb, epi_emb], dim=-1)   # (E, 2*D)
-        return self.mlp(x).squeeze(-1)               # (E,)
+    def forward(self, tcr_emb: torch.Tensor, epi_emb: torch.Tensor) -> torch.Tensor:
+        bil  = self.bilinear(tcr_emb, epi_emb)
+        prod = tcr_emb * epi_emb
+        x    = torch.cat([tcr_emb, epi_emb, prod, bil], dim=-1)
+        return self.mlp(x).squeeze(-1)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -184,109 +221,60 @@ class MLPDecoder(nn.Module):
 
 class TCREpitopeGNN(nn.Module):
     """
-    Full bipartite GNN for TCR–Epitope binding link prediction.
+    Bipartite GNN for TCR–Epitope binding link prediction.
 
-    Forward pass:
-      1. Project TCR and epitope features independently
-      2. Run GNN encoder (SAGE or GAT) on the bipartite graph
-      3. Decode (TCR_i, Epitope_j) pairs with dot product or MLP
-      4. Return logits (binary cross-entropy applied outside)
-
-    Args:
-        esm_dim     : ESM2 embedding dimension (320 for 8M model)
-        hidden_dim  : GNN hidden dimension
-        out_dim     : final node embedding dimension
-        n_layers    : GNN depth
-        encoder_type: "sage" or "gat"
-        decoder_type: "dot" or "mlp"
-        n_heads     : attention heads (GAT only)
-        dropout     : dropout rate throughout
+    Forward:
+      1. Project TCR and epitope ESM2 features independently
+      2. Alternating bipartite message passing (n_rounds)
+      3. Residual connections
+      4. Score candidate pairs → raw logits (apply BCE in the training loop)
     """
     def __init__(
         self,
         esm_dim     : int   = 320,
-        hidden_dim  : int   = 128,
-        out_dim     : int   = 64,
-        n_layers    : int   = 2,
+        hidden_dim  : int   = 256,
+        out_dim     : int   = 128,
+        n_rounds    : int   = 2,
         encoder_type: str   = "sage",
-        decoder_type: str   = "dot",
+        decoder_type: str   = "bilinear",
         n_heads     : int   = 4,
         dropout     : float = 0.1,
     ):
         super().__init__()
-        self.encoder_type = encoder_type
-        self.decoder_type = decoder_type
-
-        # independent input projections for TCR and epitope
         self.tcr_proj = InputProjection(esm_dim, hidden_dim, dropout)
         self.epi_proj = InputProjection(esm_dim, hidden_dim, dropout)
-
-        # shared GNN encoder
-        if encoder_type == "sage":
-            self.encoder = SAGEEncoder(hidden_dim, hidden_dim, out_dim,
-                                        n_layers, dropout)
-        elif encoder_type == "gat":
-            self.encoder = GATEncoder(hidden_dim, hidden_dim, out_dim,
-                                       n_layers, n_heads, dropout)
-        else:
-            raise ValueError(f"encoder_type must be 'sage' or 'gat', got '{encoder_type}'")
-
-        # link prediction decoder
+        self.encoder  = AlternatingBipartiteEncoder(
+            hidden_dim, out_dim, encoder_type, n_rounds, n_heads, dropout
+        )
         if decoder_type == "dot":
             self.decoder = DotProductDecoder()
-        elif decoder_type == "mlp":
-            self.decoder = MLPDecoder(out_dim * 2, hidden_dim, dropout)
+        elif decoder_type in ("bilinear", "mlp"):
+            self.decoder = BilinearMLPDecoder(out_dim, hidden_dim, dropout)
         else:
-            raise ValueError(f"decoder_type must be 'dot' or 'mlp', got '{decoder_type}'")
+            raise ValueError(f"decoder_type must be 'dot' or 'bilinear', got '{decoder_type}'")
 
     def encode(self, data: HeteroData):
-        """
-        Run input projection + GNN encoder on the heterogeneous bipartite graph.
-        Returns (tcr_embeddings, epitope_embeddings).
+        tcr_h    = self.tcr_proj(data["tcr"].x)
+        epi_h    = self.epi_proj(data["epitope"].x)
+        edge_fwd = data["tcr",     "binds",     "epitope"].edge_index
+        edge_rev = data["epitope", "rev_binds", "tcr"    ].edge_index
+        return self.encoder(tcr_h, epi_h, edge_fwd, edge_rev)
 
-        For bipartite graphs, SAGEConv and GATConv accept a tuple (x_src, x_dst)
-        where indices in edge_index refer to positions within x_src and x_dst
-        respectively — never concatenate node tensors or offset indices.
-
-        Two message-passing passes:
-          1. TCR -> Epitope: epitopes aggregate from TCR neighbours
-          2. Epitope -> TCR: TCRs aggregate from epitope neighbours
-        """
-        tcr_x = self.tcr_proj(data["tcr"].x)      # (N_tcr, hidden_dim)
-        epi_x = self.epi_proj(data["epitope"].x)  # (N_epi, hidden_dim)
-
-        edge_fwd = data["tcr", "binds",      "epitope"].edge_index  # src=tcr, dst=epi
-        edge_rev = data["epitope", "rev_binds", "tcr"].edge_index   # src=epi, dst=tcr
-
-        # epitopes aggregate from TCR neighbours
-        epi_out = self.encoder((tcr_x, epi_x), edge_fwd)  # (N_epi, out_dim)
-
-        # TCRs aggregate from epitope neighbours
-        tcr_out = self.encoder((epi_x, tcr_x), edge_rev)  # (N_tcr, out_dim)
-
-        return tcr_out, epi_out
-
-    def decode(self, tcr_emb, epi_emb, edge_label_index):
-        """
-        Score candidate (TCR, Epitope) pairs.
-
-        Args:
-            tcr_emb         : (N_tcr, out_dim)
-            epi_emb         : (N_epi, out_dim)
-            edge_label_index: (2, E_candidates) — pairs to score
-
-        Returns:
-            logits: (E_candidates,)
-        """
-        src = edge_label_index[0]   # TCR indices
-        dst = edge_label_index[1]   # epitope indices
+    def decode(
+        self,
+        tcr_emb         : torch.Tensor,
+        epi_emb         : torch.Tensor,
+        edge_label_index: torch.Tensor,
+    ) -> torch.Tensor:
+        src = edge_label_index[0]
+        dst = edge_label_index[1]
         return self.decoder(tcr_emb[src], epi_emb[dst])
 
-    def forward(self, data: HeteroData, edge_label_index):
+    def forward(self, data: HeteroData, edge_label_index: torch.Tensor) -> torch.Tensor:
         tcr_emb, epi_emb = self.encode(data)
         return self.decode(tcr_emb, epi_emb, edge_label_index)
 
-    def count_parameters(self):
+    def count_parameters(self) -> int:
         return sum(p.numel() for p in self.parameters() if p.requires_grad)
 
 
@@ -295,15 +283,28 @@ class TCREpitopeGNN(nn.Module):
 # ─────────────────────────────────────────────────────────────────────────────
 
 def build_model(cfg: dict) -> TCREpitopeGNN:
-    """Build a TCREpitopeGNN from a config dict (loaded from YAML)."""
-    model_cfg = cfg["model"]
+    """
+    Build TCREpitopeGNN from a config dict loaded from YAML.
+
+    Expected YAML structure:
+        model:
+          esm_dim:      320
+          hidden_dim:   256
+          out_dim:      128
+          n_rounds:     2
+          encoder_type: sage    # or gat
+          decoder_type: bilinear  # or dot
+          n_heads:      4       # GAT only
+          dropout:      0.1
+    """
+    m = cfg["model"]
     return TCREpitopeGNN(
-        esm_dim      = model_cfg.get("esm_dim",      320),
-        hidden_dim   = model_cfg.get("hidden_dim",   128),
-        out_dim      = model_cfg.get("out_dim",       64),
-        n_layers     = model_cfg.get("n_layers",       2),
-        encoder_type = model_cfg.get("encoder_type", "sage"),
-        decoder_type = model_cfg.get("decoder_type", "dot"),
-        n_heads      = model_cfg.get("n_heads",        4),
-        dropout      = model_cfg.get("dropout",       0.1),
+        esm_dim      = m.get("esm_dim",      320),
+        hidden_dim   = m.get("hidden_dim",   256),
+        out_dim      = m.get("out_dim",      128),
+        n_rounds     = m.get("n_rounds",       2),
+        encoder_type = m.get("encoder_type", "sage"),
+        decoder_type = m.get("decoder_type", "bilinear"),
+        n_heads      = m.get("n_heads",        4),
+        dropout      = m.get("dropout",       0.1),
     )

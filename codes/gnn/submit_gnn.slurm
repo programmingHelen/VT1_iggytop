@@ -2,59 +2,115 @@
 #SBATCH --job-name=tcr_gnn
 #SBATCH --output=/cluster/home/martihe1/log/%j_%N__tcr_gnn.out
 #SBATCH --error=/cluster/home/martihe1/log/%j_%N__tcr_gnn.err
-#SBATCH --time=02:00:00
+#SBATCH --time=04:00:00
 #SBATCH --mem=32G
 #SBATCH --cpus-per-task=8
 #SBATCH --gres=gpu:1
 #SBATCH --partition=gpu_top
 #SBATCH --account=cai_exp
 
-echo "Job ID : $SLURM_JOB_ID"
-echo "Node   : $(hostname)"
-echo "Time   : $(date)"
+# ── paths ─────────────────────────────────────────────────────────────────────
+# Your cluster project root is your home directory where 'codes', 'data', etc. live
+PROJECT=/cluster/home/martihe1
+LOG_DIR=$PROJECT/log
+OUT_DIR=$PROJECT/outputs/gnn_models
 
-module load python/3.10.14
-source /cluster/home/martihe1/venv/bin/activate
+# Change this path to match your environment folder name (e.g., venv or venv_fresko)
+VENV_PATH=$PROJECT/venv
 
-# install torch_geometric if missing
-python3 -c "import torch_geometric" 2>/dev/null || {
-    echo "Installing torch_geometric ..."
-    pip install -q torch_geometric
-    pip install -q torch_scatter torch_sparse -f https://data.pyg.org/whl/torch-$(python3 -c "import torch; print(torch.__version__)").html
+echo "Job ID  : $SLURM_JOB_ID"
+echo "Node    : $(hostname)"
+echo "Time    : $(date)"
+echo "Project : $PROJECT"
+
+# ── environment ───────────────────────────────────────────────────────────────
+# Explicitly activate your virtual environment (Avoid loading system python modules)
+source $VENV_PATH/bin/activate
+
+# Define an explicit pointer to the environment's python execution binary
+PYTHON_EXEC=$VENV_PATH/bin/python
+
+# Install package in editable mode if not already installed
+$PYTHON_EXEC -c "import codes.gnn.models" 2>/dev/null || {
+    echo "Installing iggytop package ..."
+    $PYTHON_EXEC -m pip install -q -e $PROJECT
 }
 
-python3 -c "import yaml" 2>/dev/null || pip install -q pyyaml
+# Install torch_geometric if missing
+$PYTHON_EXEC -c "import torch_geometric" 2>/dev/null || {
+    echo "Installing torch_geometric ..."
+    $PYTHON_EXEC -m pip install -q torch_geometric
+    $PYTHON_EXEC -m pip install -q torch_scatter torch_sparse \
+        -f https://data.pyg.org/whl/torch-$($PYTHON_EXEC -c "import torch; print(torch.__version__)").html
+}
 
-cd /cluster/home/martihe1
-mkdir -p outputs/checkpoints log
+$PYTHON_EXEC -c "import yaml"    2>/dev/null || $PYTHON_EXEC -m pip install -q pyyaml
+$PYTHON_EXEC -c "import sklearn" 2>/dev/null || $PYTHON_EXEC -m pip install -q scikit-learn
+$PYTHON_EXEC -c "import mlflow"  2>/dev/null || $PYTHON_EXEC -m pip install -q mlflow
 
-CONFIG=${1:-configs/sage_dot.yaml}   # default: sage_dot, override with: sbatch submit_gnn.slurm configs/gat_mlp.yaml
+# ── args ──────────────────────────────────────────────────────────────────────
+CONFIG_NAME=${1:-sage_bilinear}
 MODE=${2:-train}
+OVERRIDES=${@:3} 
 
-echo "Config : $CONFIG"
-echo "Mode   : $MODE"
+# Fixed: Removed the redundant /codes/ folder duplicate
+CONFIG=$PROJECT/codes/gnn/configs/${CONFIG_NAME}.yaml
 
-# ── smoke test first ─────────────────────────────────────────────────────────
-echo "Running smoke test ..."
-python3 -u /cluster/home/martihe1/codes/gnn/train.py \
-    --config /cluster/home/martihe1/codes/gnn/$CONFIG \
-    --mode one_batch
+echo "Config  : $CONFIG"
+echo "Mode    : $MODE"
+echo "Overrides: $OVERRIDES"
+
+# ── setup output dirs ─────────────────────────────────────────────────────────
+mkdir -p $LOG_DIR $OUT_DIR
+
+cd $PROJECT
+
+# ── smoke test ────────────────────────────────────────────────────────────────
+echo ""
+echo "=== Smoke test (one_batch) ==="
+$PYTHON_EXEC -u -m codes.gnn.train \
+    --config $CONFIG \
+    --mode one_batch \
+    --no-mlflow \
+    $OVERRIDES
 
 if [ $? -ne 0 ]; then
-    echo "Smoke test FAILED — aborting."
+    echo "Smoke test FAILED — aborting job."
     exit 1
 fi
 
-echo "Smoke test passed. Starting training ..."
+echo "Smoke test passed."
+
+# skip full training if mode was one_batch
+if [ "$MODE" = "one_batch" ]; then
+    echo "Mode is one_batch — skipping full training."
+    echo "Done at $(date)"
+    exit 0
+fi
 
 # ── full training ─────────────────────────────────────────────────────────────
-python3 -u /cluster/home/martihe1/codes/gnn/train.py \
-    --config /cluster/home/martihe1/codes/gnn/$CONFIG \
-    --mode $MODE
+echo ""
+echo "=== Full training ==="
+$PYTHON_EXEC -u -m codes.gnn.train \
+    --config $CONFIG \
+    --mode $MODE \
+    $OVERRIDES
 
+echo ""
 echo "Done at $(date)"
 
-# Submit examples:
-#   sbatch submit_gnn.slurm configs/sage_dot.yaml train   ← fast baseline
-#   sbatch submit_gnn.slurm configs/gat_mlp.yaml  train   ← attention model
-#   sbatch submit_gnn.slurm configs/sage_dot.yaml training.epochs=5   ← quick test
+# ── submit examples ───────────────────────────────────────────────────────────
+# Default SAGE + bilinear, full training:
+#   sbatch codes/gnn/submit_gnn.slurm
+#
+# GAT variant:
+#   sbatch codes/gnn/submit_gnn.slurm gat_bilinear
+#
+# Quick 5-epoch test (no GPU queue wait):
+#   sbatch codes/gnn/submit_gnn.slurm sage_bilinear train training.epochs=5
+#
+# Smoke test only:
+#   sbatch codes/gnn/submit_gnn.slurm sage_bilinear one_batch
+#
+# Check logs:
+#   tail -f log/<job_id>_*_tcr_gnn.out
